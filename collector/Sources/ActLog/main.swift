@@ -144,7 +144,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func purgeOld() {
-        let c = Privacy.config
+        let c = Config.load(dir: dataDir)
+        guard c.canPurge else { return }
         store.purge(contentDays: c.contentRetentionDays, allDays: c.retentionDays, limit: c.purgeLimit(dataDir: dataDir))
     }
 

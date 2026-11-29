@@ -5,8 +5,10 @@ import actlog_brain as B
 
 CFG = {**B.DEFAULT_CONFIG}
 failed = 0
+checks = []
 def check(name, ok, detail=""):
     global failed
+    checks.append((name, bool(ok), detail))
     print(("PASS " if ok else "FAIL ") + name + ("" if ok else f"  → {detail}"))
     failed += 0 if ok else 1
 
@@ -155,5 +157,67 @@ cfg = B.INBOX.parent / "config.json"
 cfg.write_text('{"contentRetentionDays": 0, "retentionDays": 7}')
 check("보존 기간 설정 읽기", B.retention(cfg) == (0, 7) and B.retention(B.INBOX.parent / "없음.json") == (30, 180))
 
+# Hardening: only missing configs may enable default retention.
+from unittest.mock import patch
+with tempfile.TemporaryDirectory() as temp:
+    data = Path(temp)
+    (data / "wiki" / "timeline").mkdir(parents=True)
+    hard = B.Brain.__new__(B.Brain)
+    hard.db = sqlite3.connect(":memory:")
+    hard.db.executescript(B.SCHEMA)
+    hard.wiki = data / "wiki"
+    for eid, age in ((1, 250), (2, 200)):
+        hard.db.execute("INSERT INTO episodes(id,start,end,summary) VALUES(?,?,?,'{}')", (eid, now-age*86400, now-age*86400+60))
+    hard.db.commit()
+    config = data / "config.json"
+    with patch.object(B, "DATA", data), patch.object(B.archive, "run") as run_archive:
+        for broken in ('{broken', '[]'):
+            config.write_text(broken)
+            check("손상 config: 보관·삭제 건너뜀", hard.tidy() == 0 and not run_archive.called
+                  and hard.db.execute("SELECT count(*) FROM episodes").fetchone()[0] == 2)
+            check("손상 config: 원문 보존·retention 비활성", config.read_text() == broken and B.retention(config) == (0, 0))
+        config.unlink()
+        config.mkdir()  # Existing but unreadable as a file, even when running as root.
+        check("읽을 수 없는 config 삭제 금지", hard.tidy() == 0 and not run_archive.called)
+        config.rmdir()
+        config.write_text(json.dumps({"archiveTo": "fake:/archive"}))
+        (data / "archive.json").write_text(json.dumps({"through": now-220*86400}))
+        check("설정 복구: 보관 상한까지만 삭제", hard.tidy() > 0 and hard.db.execute("SELECT id,summary FROM episodes").fetchall() == [(2, '{}')])
+    for invalid in (float("inf"), float("nan"), -1, True, now+2*86400):
+        check("잘못된 purge 상한 거부", hard.purge(now, (1, 1), limit=invalid) == 0
+              and hard.db.execute("SELECT count(*) FROM episodes").fetchone()[0] == 1)
+    hard.db.close()
+
+# Initial old-only DBs must persist the skipped cursor, even with an empty batch.
+hard = B.Brain.__new__(B.Brain)
+hard.db = sqlite3.connect(":memory:")
+hard.db.executescript(B.SCHEMA)
+hard.ev = sqlite3.connect(":memory:")
+hard.ev.execute("CREATE TABLE events(id INTEGER PRIMARY KEY, ts REAL, source TEXT, app TEXT, bundle TEXT, window TEXT, url TEXT, payload TEXT, privacy TEXT)")
+hard.seg = B.Segmenter(CFG, lambda ep: None)
+hard.open_row = None
+hard._save = lambda *args: 1
+hard.ev.execute("INSERT INTO events VALUES(1,1,'browser','Chrome',?,'old','https://old.example','{}','none')", (CH,))
+check("초기 old-only 이벤트 건너뜀", hard.ingest() == 0 and hard.get("cursor") == '1' and hard.seg.ep is None)
+for eid, port in ((2, "abc"), (3, "65536"), (4, "8080")):
+    hard.ev.execute("INSERT INTO events VALUES(?,?,'browser','Chrome',?,'local',?,'{}','none')", (eid, now, CH, 'http://localhost:'+port))
+check("잘못된 포트 다음 정상 이벤트까지 커서 이동", hard.ingest() == 3 and hard.get("cursor") == '4')
+check("포트 유효성·정상 로컬 분류", B.url_context('http://localhost:abc') is None
+      and B.url_context('http://localhost:65536') is None and B.url_context('http://localhost:8080') == 'local:8080')
+hard.ev.close()
+hard.db.close()
+
 print("\n모두 통과" if not failed else f"\n실패 {failed}건")
-sys.exit(1 if failed else 0)
+def load_tests(loader, tests, pattern):
+    import unittest
+    suite = unittest.TestSuite()
+    for name, ok, detail in checks:
+        def verify(ok=ok, detail=detail):
+            if not ok:
+                raise AssertionError(str(detail))
+        suite.addTest(unittest.FunctionTestCase(verify, description=name))
+    return suite
+
+
+if __name__ == "__main__":
+    sys.exit(1 if failed else 0)

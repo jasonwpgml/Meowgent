@@ -101,6 +101,13 @@ struct Config: Codable {
         return through
     }
 
+    /// Runtime status only; never serialized into config.json.
+    var canPurge = true
+
+    enum CodingKeys: String, CodingKey {
+        case blockedBundles, blockedDomains, textSkipBundles, editorBundles, captureClipboard, textIdlePauseSeconds, maxClipboardChars, afkSeconds, maxTextChars, largeDocumentChars, captureAIResponses, aiResponsesFromDesktopApps, maxAIResponseChars, trustSafari, contentRetentionDays, retentionDays, archiveTo, recordSensitive
+    }
+
     init() {}
 
     /// 파일에 없는 키는 기본값을 쓴다 (설정 키가 늘어나도 기존 config.json이 깨지지 않게).
@@ -129,12 +136,18 @@ struct Config: Codable {
 
     static func load(dir: URL) -> Config {
         let url = dir.appendingPathComponent("config.json")
-        if let data = try? Data(contentsOf: url) {
-            do {
-                return try JSONDecoder().decode(Config.self, from: data)
-            } catch {
-                Log.write("config.json 해석 실패, 기본값 사용 (파일은 그대로 둠): \(error)")
-                return Config()
+        do {
+            let data = try Data(contentsOf: url)
+            return try JSONDecoder().decode(Config.self, from: data)
+        } catch {
+            let e = error as NSError
+            // Only a missing file may be replaced with defaults. Other failures disable deletion.
+            if e.domain != NSCocoaErrorDomain || e.code != NSFileReadNoSuchFileError
+                || (try? FileManager.default.destinationOfSymbolicLink(atPath: url.path)) != nil {
+                Log.write("config.json 읽기·해석 실패: 파일 보존, 삭제 건너뜀")
+                var cfg = Config()
+                cfg.canPurge = false
+                return cfg
             }
         }
         let enc = JSONEncoder()
@@ -193,9 +206,34 @@ enum Privacy {
         "auth_tran_id", "nonce", "assertion", "samlresponse",
     ]
 
+    private static let redirectParams: Set<String> = [
+        "next", "redirect", "redirect_uri", "redirect_url", "redirecturl", "return", "returnurl", "return_url",
+        "return_to", "callback", "callback_url", "continue", "url", "destination", "dest",
+    ]
+
+    private static func nestedSensitive(_ value: String, depth: Int = 0) -> Bool {
+        // Bound recursive redirects and repeated percent decoding; fail closed at the bound.
+        guard depth < 8 else { return true }
+        if let decoded = value.removingPercentEncoding, decoded != value,
+           nestedSensitive(decoded, depth: depth + 1) { return true }
+        guard let c = URLComponents(string: value) else { return false }
+        if c.user != nil || c.password != nil { return true }
+        if let fragment = c.fragment, nestedSensitive("?" + fragment, depth: depth + 1) { return true }
+        return (c.queryItems ?? []).contains { item in
+            let key = item.name.lowercased()
+            return sensitiveParams.contains(key) || key.hasSuffix("token")
+                || (redirectParams.contains(key) && nestedSensitive(item.value ?? "", depth: depth + 1))
+        }
+    }
+
     static func sanitize(url: String?) -> String? {
         guard let url, var c = URLComponents(string: url) else { return url }
         var changed = false
+        if ["http", "https"].contains(c.scheme?.lowercased() ?? ""), c.user != nil || c.password != nil {
+            c.user = nil
+            c.password = nil
+            changed = true
+        }
         if let items = c.queryItems {
             c.queryItems = items.map { item in
                 if sensitiveParams.contains(item.name.lowercased()) || item.name.lowercased().hasSuffix("token") {
@@ -210,10 +248,16 @@ enum Privacy {
             c.fragment = "REDACTED"
             changed = true
         }
-        // 로그인 후 돌아갈 주소(continue=…) 안에 또 코드가 들어 있는 경우까지는 풀지 않고 통째로 가린다
-        if let items = c.queryItems, items.contains(where: { ["continue", "redirect_uri", "returnurl", "return_to", "next"].contains($0.name.lowercased()) && ($0.value ?? "").count > 80 }) {
-            c.queryItems = c.queryItems?.map { ["continue", "redirect_uri", "returnurl", "return_to", "next"].contains($0.name.lowercased()) ? URLQueryItem(name: $0.name, value: "REDACTED") : $0 }
-            changed = true
+        // Redirect targets can contain short credentials too; ordinary relative paths stay intact.
+        if let items = c.queryItems {
+            c.queryItems = items.map { item in
+                if redirectParams.contains(item.name.lowercased()),
+                   let value = item.value, value.count > 80 || nestedSensitive(value) {
+                    changed = true
+                    return URLQueryItem(name: item.name, value: "REDACTED")
+                }
+                return item
+            }
         }
         return changed ? (c.string ?? url) : url
     }

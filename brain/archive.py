@@ -12,6 +12,7 @@ import gzip
 import hashlib
 import io
 import json
+import math
 import os
 import re
 import socket
@@ -53,12 +54,24 @@ def load_state(data):
     return s if isinstance(s, dict) else {}
 
 
-def limit(cfg, data):
+def valid_through(value, now=None):
+    """Only finite, non-negative numeric archive boundaries may permit deletion."""
+    try:
+        return (isinstance(value, (int, float)) and not isinstance(value, bool)
+                and math.isfinite(value) and 0 <= value <= (time.time() if now is None else now) + 86400)
+    except OverflowError:
+        return False
+
+
+def limit(cfg, data, log=print, now=None):
     """지워도 되는 시각의 상한. 보관을 안 켰으면 None, 켰는데 아직 보관한 게 없으면 0"""
     if not enabled(cfg):
         return None
     t = load_state(data).get("through")
-    return float(t) if isinstance(t, (int, float)) and not isinstance(t, bool) else 0.0
+    if not valid_through(t, now):
+        log("보관 through 값이 없거나 잘못되어 삭제 금지")
+        return 0.0
+    return float(t)
 
 
 def cutoff(now, content, total):
@@ -172,7 +185,13 @@ def run(cfg, data, wiki, days, now=None, log=print, sender=send):
     end = cutoff(now, *days)
     state = load_state(data)
     start = state.get("through", 0)
-    start = float(start) if isinstance(start, (int, float)) and not isinstance(start, bool) else 0.0
+    if not valid_through(start, now):
+        msg = "보관 through 값이 잘못되어 보관·삭제 중단"
+        log(msg)
+        state["last_error"] = msg
+        save_state(data, state)
+        return 0.0
+    start = float(start)
     if end is None or end <= start:
         return 0
     fmt = lambda t: datetime.fromtimestamp(t).strftime("%Y%m%d") if t > 0 else "start"

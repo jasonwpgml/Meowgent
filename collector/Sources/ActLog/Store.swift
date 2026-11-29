@@ -69,14 +69,29 @@ final class Store {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
         path = dir.appendingPathComponent("actlog.db")
-        guard sqlite3_open(path.path, &db) == SQLITE_OK else {
-            throw NSError(domain: "ActLog", code: 1, userInfo: [NSLocalizedDescriptionKey: "DB를 열 수 없음: \(path.path)"])
+        do {
+            guard sqlite3_open(path.path, &db) == SQLITE_OK else { throw initError() }
+            chmod(path.path, 0o600)
+            guard sqlite3_exec(db, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=3000;", nil, nil, nil) == SQLITE_OK,
+                  sqlite3_exec(db, Store.schema, nil, nil, nil) == SQLITE_OK else { throw initError() }
+            let sql = "INSERT INTO events(ts,mono,source,app,bundle,pid,window,url,payload,privacy) VALUES(?,?,?,?,?,?,?,?,?,?)"
+            guard sqlite3_prepare_v2(db, sql, -1, &insert, nil) == SQLITE_OK, insert != nil else { throw initError() }
+        } catch {
+            sqlite3_finalize(insert)
+            insert = nil
+            sqlite3_close(db)
+            db = nil
+            throw error
         }
-        chmod(path.path, 0o600)
-        exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=3000;")
-        exec(Store.schema)
-        let sql = "INSERT INTO events(ts,mono,source,app,bundle,pid,window,url,payload,privacy) VALUES(?,?,?,?,?,?,?,?,?,?)"
-        sqlite3_prepare_v2(db, sql, -1, &insert, nil)
+    }
+
+    private func initError() -> NSError {
+        NSError(domain: "ActLog", code: 1, userInfo: [NSLocalizedDescriptionKey: "SQLite 초기화 실패"])
+    }
+
+    deinit {
+        sqlite3_finalize(insert)
+        sqlite3_close(db)
     }
 
     private func exec(_ sql: String) {

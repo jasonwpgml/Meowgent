@@ -97,18 +97,33 @@ def log(msg):
         pass
 
 
+class ConfigReadError(ValueError):
+    """An existing collector config must be preserved and must never enable deletion."""
+
+
 def collector_config(path=None):
-    """수집기 config.json (보존 기간·보관할 곳). 없거나 깨졌으면 빈 dict"""
+    """Missing config uses defaults; unreadable or non-object config fails closed."""
+    path = path or DATA / "config.json"
     try:
-        c = json.loads((path or DATA / "config.json").read_text())
-    except (OSError, ValueError):
-        c = {}
-    return c if isinstance(c, dict) else {}
+        c = json.loads(path.read_text())
+    except FileNotFoundError as e:
+        if not os.path.lexists(path):
+            return {}
+        raise ConfigReadError("config.json 읽기 실패") from e
+    except (OSError, ValueError) as e:
+        raise ConfigReadError("config.json 읽기·해석 실패") from e
+    if not isinstance(c, dict):
+        raise ConfigReadError("config.json 이 JSON 객체가 아님")
+    return c
 
 
 def retention(path=None, cfg=None):
-    """수집기 config.json 의 보존 기간 (글 내용 일수, 전체 일수). 0 = 안 지움. 수집기(Config)와 같은 기본값"""
-    c = collector_config(path) if cfg is None else cfg
+    """Unreadable config disables retention; missing config uses collector defaults."""
+    try:
+        c = collector_config(path) if cfg is None else cfg
+    except ConfigReadError:
+        log("config.json 읽기 실패: 보존 기간 정리 건너뜀")
+        return 0, 0
     pick = lambda k, d: int(c[k]) if isinstance(c.get(k), (int, float)) and not isinstance(c.get(k), bool) else d
     return pick("contentRetentionDays", 30), pick("retentionDays", 180)
 
@@ -142,13 +157,14 @@ def url_context(url):
         return None
     try:
         u = urlsplit(url)
+        port = u.port
     except ValueError:
         return None
     if u.scheme == "file":
         parts = [p for p in unquote(u.path).split("/") if p]
         return "file:/" + "/".join(parts[:6])
     if u.hostname in ("127.0.0.1", "localhost"):
-        return f"local:{u.port}"
+        return f"local:{port}"
     if u.scheme in ("http", "https") and u.hostname:
         host = u.hostname.lower()
         return host[4:] if host.startswith("www.") else host
@@ -567,8 +583,10 @@ class Brain:
         if cursor is None:
             # 처음 실행: 오늘 0시부터
             start = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
-            r = self.ev.execute("SELECT min(id) FROM events WHERE ts >= ?", (start,)).fetchone()
-            cursor = (r[0] or 1) - 1
+            cursor = self.ev.execute(
+                "SELECT coalesce((SELECT min(id)-1 FROM events WHERE ts >= ?), (SELECT max(id) FROM events), 0)",
+                (start,)).fetchone()[0]
+            self.put("cursor", cursor)
         cursor = int(cursor)
         rows = self.ev.execute(
             "SELECT id, ts, source, app, bundle, window, url, payload, privacy FROM events WHERE id > ? ORDER BY id LIMIT ?",
@@ -695,18 +713,25 @@ class Brain:
 
     def tidy(self):
         """보관할 곳(archiveTo)을 정했으면 먼저 보내고, 보낸 데까지만 지운다 (brain/archive.py)"""
-        cfg = collector_config()
+        try:
+            cfg = collector_config()
+        except ConfigReadError:
+            log("config.json 읽기 실패: 보관·삭제 건너뜀")
+            return 0
         days = retention(cfg=cfg)
         try:
             archive.run(cfg, DATA, self.wiki, days, log=log)
         except Exception as e:  # noqa: BLE001 — 보관이 실패해도 판단은 계속. through 가 안 올라가 지우지도 않는다
             log(f"오래된 기록 보관 중 오류: {type(e).__name__}: {e}")
-        return self.purge(days=days, limit=archive.limit(cfg, DATA))
+        return self.purge(days=days, limit=archive.limit(cfg, DATA, log=log))
 
     def purge(self, now=None, days=None, limit=None):
         """보존 기간: 글 내용이 든 구간 요약·하루 타임라인은 글 내용 기간, 구간 자체는 전체 기간이 지나면 지운다.
         limit 은 보관이 끝난 시각: 그보다 나중 것은 기간이 지났어도 남긴다"""
         now = now or time.time()
+        if limit is not None and not archive.valid_through(limit, now):
+            log("보관 through 값이 잘못되어 삭제 건너뜀")
+            return 0
         content, total = days or retention()
         cap = float("inf") if limit is None else limit
         self.db.execute("PRAGMA secure_delete=ON")

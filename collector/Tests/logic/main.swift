@@ -799,6 +799,22 @@ do {
         return sqlite3_column_text(st, 0).map { String(cString: $0) } ?? ""
     }
     let all = "window:200,text:40,window:40,clipboard:31,text:10,app:1"
+    let configFile = dir.appendingPathComponent("config.json")
+    try! Data("{broken".utf8).write(to: configFile)
+    let brokenConfig = Config.load(dir: dir)
+    if brokenConfig.canPurge {
+        store.purge(contentDays: brokenConfig.contentRetentionDays, allDays: brokenConfig.retentionDays)
+    }
+    check("손상 config가 기존 원본 행을 보존", !brokenConfig.canPurge && left() == all)
+    try! Data("{\"archiveTo\":\"fake:/archive\"}".utf8).write(to: configFile)
+    try! Data("{\"through\":0}".utf8).write(to: dir.appendingPathComponent("archive.json"))
+    let restoredConfig = Config.load(dir: dir)
+    if restoredConfig.canPurge {
+        store.purge(contentDays: restoredConfig.contentRetentionDays, allDays: restoredConfig.retentionDays,
+                    limit: restoredConfig.purgeLimit(dataDir: dir), now: now)
+    }
+    check("config 복구 후 보관 안 된 원본 유지", restoredConfig.canPurge && left() == all)
+
     store.purge(contentDays: 30, allDays: 180, limit: 0, now: now)
     check("보관한 게 없으면 안 지움", left() == all, left())
     store.purge(contentDays: 30, allDays: 180, limit: now - 35 * 86400, now: now)
@@ -808,6 +824,7 @@ do {
     check("보존 기간: 글 내용은 30일, 나머지는 180일", left() == "window:40,text:10,app:1", left())
     sqlite3_close(db)
 
+    try? FileManager.default.removeItem(at: dir.appendingPathComponent("archive.json"))
     var cfg = Config()
     check("보관 안 켰으면 상한 없음", cfg.purgeLimit(dataDir: dir) == nil)
     cfg.archiveTo = "samsung:/C:/arch"
@@ -819,6 +836,91 @@ do {
     let fromFile = try! JSONDecoder().decode(Config.self, from: Data("{\"archiveTo\": \"samsung:/x\"}".utf8))
     check("config.json 의 archiveTo 읽기", fromFile.archiveTo == "samsung:/x" && Config().archiveTo == nil)
     try? FileManager.default.removeItem(at: dir)
+}
+
+// Shared URL sanitizer and webhook formatting use the same privacy boundary.
+do {
+    for raw in ["http://user:pass@example.test/home", "https://user:pass@example.test/home"] {
+        let clean = Privacy.sanitize(url: raw) ?? ""
+        let body = InboxForwardRules.body(["url": raw, "text": "test"], id: "fake", machine: "test")
+        check("HTTP userinfo 제거", clean == raw.replacingOccurrences(of: "user:pass@", with: ""))
+        check("웹훅 userinfo 제거", !(body["context"] as? String ?? "").contains("user:pass@") && body["url"] as? String == clean)
+    }
+    for target in ["/cb?code=1234", "/cb?token=1234", "https://user:pass@example.test/cb",
+                   "/cb?next=%2Fcb%3Fsecret%3D1234"] {
+        for param in ["next", "redirect", "redirect_uri", "return", "return_to", "callback", "continue", "url"] {
+            var c = URLComponents(string: "https://example.test/login")!
+            c.queryItems = [URLQueryItem(name: param, value: target)]
+            let raw = c.string!
+            let cleaned = Privacy.sanitize(url: raw)!
+            let body = InboxForwardRules.body(["url": raw, "text": "test"], id: "fake", machine: "test")
+            check("짧은 중첩 인증 URL 마스킹", URLComponents(string: cleaned)?.queryItems?.first?.value == "REDACTED")
+            check("웹훅 중첩 인증 URL 마스킹", body["url"] as? String == cleaned && (body["context"] as? String ?? "").contains(cleaned))
+        }
+    }
+    for target in ["/home", "/dashboard", "/projects/123"] {
+        let raw = "https://example.test/?next=" + target
+        check("정상 상대경로 유지", Privacy.sanitize(url: raw) == raw && InboxForwardRules.link(raw) == raw)
+    }
+}
+
+// Missing config gets defaults; existing corrupt/unreadable files stay untouched.
+do {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try! FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let config = dir.appendingPathComponent("config.json")
+    check("없는 config만 기본값 작성", Config.load(dir: dir).canPurge && FileManager.default.fileExists(atPath: config.path))
+    for raw in ["{broken", "[]"] {
+        try! Data(raw.utf8).write(to: config)
+        let c = Config.load(dir: dir)
+        check("손상 config 보존·삭제 금지", !c.canPurge && (try! String(contentsOf: config, encoding: .utf8)) == raw)
+    }
+    try! FileManager.default.removeItem(at: config)
+    try! FileManager.default.createDirectory(at: config, withIntermediateDirectories: false)
+    check("읽을 수 없는 기존 config 삭제 금지", !Config.load(dir: dir).canPurge)
+    try! FileManager.default.removeItem(at: config)
+    try! Data("{\"archiveTo\":\"fake:/archive\"}".utf8).write(to: config)
+    let restored = Config.load(dir: dir)
+    check("config 복구 후 보관 상한 사용", restored.canPurge && restored.purgeLimit(dataDir: dir) == 0)
+    let encoded = try! JSONEncoder().encode(restored)
+    check("config 읽기 상태는 직렬화하지 않음", !String(data: encoded, encoding: .utf8)!.contains("canPurge"))
+}
+
+// Store initialization must fail for both schema and INSERT preparation errors.
+do {
+    for schema in ["CREATE TABLE events(id INTEGER PRIMARY KEY)",
+                   "CREATE TABLE events(id INTEGER PRIMARY KEY, ts REAL, source TEXT)"] {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try! FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        var db: OpaquePointer?
+        sqlite3_open(dir.appendingPathComponent("actlog.db").path, &db)
+        sqlite3_exec(db, schema, nil, nil, nil)
+        sqlite3_close(db)
+        do {
+            _ = try Store(dir: dir)
+            check("잘못된 events 스키마 초기화 실패", false)
+        } catch {
+            check("잘못된 events 스키마 초기화 실패", true)
+        }
+        sqlite3_open(dir.appendingPathComponent("actlog.db").path, &db)
+        check("초기화 실패 후 SQLite 잠금 해제", sqlite3_exec(db, "BEGIN EXCLUSIVE; DROP TABLE events; COMMIT", nil, nil, nil) == SQLITE_OK)
+        sqlite3_close(db)
+        do {
+            let store = try Store(dir: dir)
+            store.write(Event("hardening-test", payload: ["value": "fake"]), force: true)
+            store.flush()
+            sqlite3_open(store.path.path, &db)
+            var st: OpaquePointer?
+            sqlite3_prepare_v2(db, "SELECT source,payload FROM events", -1, &st, nil)
+            check("새 DB 이벤트 쓰기·읽기", sqlite3_step(st) == SQLITE_ROW
+                  && String(cString: sqlite3_column_text(st, 0)) == "hardening-test"
+                  && String(cString: sqlite3_column_text(st, 1)).contains("fake"))
+            sqlite3_finalize(st)
+            sqlite3_close(db)
+        } catch { check("새 DB 초기화", false) }
+        try? FileManager.default.removeItem(at: dir)
+    }
 }
 
 print(failed == 0 ? "\n모두 통과" : "\n실패 \(failed)건")

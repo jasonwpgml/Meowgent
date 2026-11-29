@@ -5,8 +5,10 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import cat_mind as M
 
 failed = 0
+checks = []
 def check(name, ok, detail=""):
     global failed
+    checks.append((name, bool(ok), detail))
     print(("PASS " if ok else "FAIL ") + name + ("" if ok else f"  → {detail}"))
     failed += 0 if ok else 1
 
@@ -543,6 +545,53 @@ check("할 일은 inbox 의 확인할 일로", todo is not None and json.loads(t
 m.collect_acts()
 check("실행 결과가 대화 기록에", "(한 일) 앱 열기: Safari → 됨" in (data / "mind" / "conversation.jsonl").read_text())
 
+# Git/process effects are simulated: this suite must never commit or launch agents.
+from unittest.mock import patch
+import shutil
+simulated_wt = None
+simulated_git_calls = []
+def fake_git_run(cmd, **kw):
+    global simulated_wt
+    assert cmd[0] == "git", cmd[0]
+    args = list(cmd[1:])
+    path = Path(kw.get("cwd", repo))
+    while args and args[0] in ("-C", "-c"):
+        flag, value = args[:2]
+        args = args[2:]
+        if flag == "-C": path = Path(value)
+    simulated_git_calls.append(args)
+    out = ""
+    if args[0] == "init":
+        (path / ".git" / "hooks").mkdir(parents=True)
+    elif args[0] == "rev-parse":
+        if "--absolute-git-dir" in args:
+            gd = repo / ".git" / "worktrees" / "fake"
+            gd.mkdir(parents=True, exist_ok=True)
+            out = str(gd)
+        else: out = "main"
+    elif args[:2] == ["worktree", "add"]:
+        simulated_wt = Path(args[-2])
+        simulated_wt.mkdir(parents=True)
+        (simulated_wt / ".git").write_text("gitdir: fake-test-gitdir\n")
+    elif args[0] == "diff":
+        out = "cat.txt" if "--name-only" in args else "1 file changed"
+    elif args[0] == "merge":
+        shutil.copy(simulated_wt / "cat.txt", repo / "cat.txt")
+    elif args[:2] == ["worktree", "remove"]:
+        shutil.rmtree(Path(args[-1]))
+    return subprocess.CompletedProcess(cmd, 0, out, "")
+class FakeTaskProcess:
+    pid = 12345
+    def __init__(self, cmd, **kw):
+        wt, taskdir = Path(kw["cwd"]), Path(kw["env"]["D"])
+        (wt / "cat.txt").write_text("고양이 기능")
+        (taskdir / "stdout.txt").write_text('{"result":"cat.txt 만들었음"}')
+        (taskdir / "exit").write_text("0")
+git_effects = patch.object(subprocess, "run", fake_git_run)
+process_effects = patch.object(subprocess, "Popen", FakeTaskProcess)
+git_effects.start()
+process_effects.start()
+
 # 31) 코딩 맡기기: 늘 먼저 묻고 → 고르면 worktree 에서 (가짜) 에이전트 → 커밋 → 합칠지 묻고 → 합치기
 repo = Path(tempfile.mkdtemp()) / "demo"
 repo.mkdir()
@@ -570,7 +619,7 @@ clock.t += 10
 m.watch_tasks()
 t = m.tasks.get(t["id"])
 check("끝나면 커밋하고 요약", t["state"] == "done" and t["files"] == 1 and t["summary"] == "cat.txt 만들었음", t)
-check("샌드박스가 .git 연결 파일을 지킴", (Path(t["worktree"]) / ".git").read_text() == t["git_link"])
+check("모의 실행 후 .git 연결 파일 확인", (Path(t["worktree"]) / ".git").read_text() == t["git_link"])
 check("커밋할 때 저장소 hook 은 안 돈다", not (repo.parent / "hook-ran").exists())
 prof = M.code_tasks.sandbox_profile("claude", Path("/w/wt"), Path("/d"))
 check("샌드박스: 키 폴더·데이터 읽기 막고 worktree 만 연다", '(literal "/w/wt/.git")' in prof and ".ssh" in prof
@@ -591,6 +640,10 @@ answer(merge.stem, "합치기")
 m.collect_answers()
 check("합치면 main 에 들어가고 worktree 정리", (repo / "cat.txt").exists() and m.tasks.get(t["id"])["state"] == "merged" and not Path(t["worktree"]).exists())
 check("허락 안 한 저장소는 안 맡김", m.tasks.start("claude", "other", "x", "x")[1] is not None)
+
+process_effects.stop()
+git_effects.stop()
+check("코딩 흐름은 실제 git·에이전트 없이 검증", any("commit" in args for args in simulated_git_calls))
 
 # 32) 사용자가 한 말에 근거 없는 주소 열기·기록 끄기는 먼저 묻는다 (고양이 답은 창 제목 같은 남의 글을 보고 나온다)
 (data / "mind" / "commands.json").write_text(json.dumps([{"id": "pause60", "title": "활동 기록 1시간 멈추기"}, {"id": "dashboard", "title": "대시보드"}]))
@@ -803,5 +856,68 @@ with sqlite3.connect(cxh / "thread_history_1.sqlite") as db:
     check("Codex DB: 턴도 지움", [r[0] for r in db.execute("SELECT thread_id FROM thread_turns")] == ["new"])
 check("Codex DB: 표가 없어도 안 죽음", M.prune_codex_db(Path(tempfile.mkdtemp()), 3000) == 0)
 
+# Old-only initialization and the active_since reset both skip pre-cutoff rows.
+for reset in (False, True):
+    m, clock, data = make(T0)
+    writer = sqlite3.connect(data / "actlog.db")
+    writer.execute("CREATE TABLE events(id INTEGER PRIMARY KEY, ts REAL, source TEXT, payload TEXT)")
+    writer.execute("INSERT INTO events VALUES(1,?,'afk','{}')", (T0-86400,))
+    writer.commit()
+    if reset:
+        m.st["afk_cursor"] = 0
+    seen = []
+    m.on_gap = lambda prev, ts: seen.append(ts)
+    m.read_afk()
+    check("AFK old-only 초기화·리셋 건너뜀", seen == [] and m.st["afk_cursor"] == 1)
+    writer.execute("INSERT INTO events VALUES(2,?,'app','{}')", (T0,))
+    writer.commit()
+    m.read_afk()
+    check("AFK 초기화 뒤 새 행 처리", seen == [T0] and m.st["afk_cursor"] == 2)
+    writer.close()
+
+# Insert a row immediately AFTER fetchall, before any subsequent cursor query.
+from unittest.mock import patch
+m, clock, data = make(T0)
+writer = sqlite3.connect(data / "actlog.db")
+writer.execute("PRAGMA journal_mode=WAL")
+writer.execute("CREATE TABLE events(id INTEGER PRIMARY KEY, ts REAL, source TEXT, payload TEXT)")
+writer.execute("INSERT INTO events VALUES(1,?,'app','{}')", (T0,))
+writer.commit()
+seen = []
+m.on_gap = lambda prev, ts: seen.append(ts)
+original_connect = sqlite3.connect
+class FetchedBatch:
+    def __init__(self, cur): self.cur = cur
+    def fetchall(self):
+        rows = self.cur.fetchall()
+        writer.execute("INSERT INTO events VALUES(2,?,'app','{}')", (T0+1,))
+        writer.commit()
+        return rows
+class ReadConnection:
+    def __init__(self, *args, **kw): self.db = original_connect(*args, **kw)
+    def execute(self, sql, *args):
+        cur = self.db.execute(sql, *args)
+        return FetchedBatch(cur) if sql.startswith("SELECT id, ts, source, payload,") else cur
+    def close(self): self.db.close()
+with patch.object(M.sqlite3, 'connect', ReadConnection):
+    m.read_afk()
+check("AFK 커서는 조회한 마지막 행까지만", seen == [T0] and m.st["afk_cursor"] == 1)
+m.read_afk()
+m.read_afk()
+check("조회 직후 추가된 행은 다음 호출에서 정확히 한 번", seen == [T0, T0+1] and m.st["afk_cursor"] == 2)
+writer.close()
+
 print("\n" + ("모두 통과" if not failed else f"{failed}개 실패"))
-sys.exit(1 if failed else 0)
+def load_tests(loader, tests, pattern):
+    import unittest
+    suite = unittest.TestSuite()
+    for name, ok, detail in checks:
+        def verify(ok=ok, detail=detail):
+            if not ok:
+                raise AssertionError(str(detail))
+        suite.addTest(unittest.FunctionTestCase(verify, description=name))
+    return suite
+
+
+if __name__ == "__main__":
+    sys.exit(1 if failed else 0)

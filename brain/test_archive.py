@@ -13,10 +13,12 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import archive as A  # noqa: E402
 
 failed = 0
+checks = []
 
 
 def check(name, ok, detail=""):
     global failed
+    checks.append((name, bool(ok), detail))
     print(("PASS " if ok else "FAIL ") + name + ("" if ok else f"  → {detail}"))
     failed += 0 if ok else 1
 
@@ -62,6 +64,24 @@ try:
     end = A.cutoff(now, 30, 180)
     check("보관 범위 끝은 30일 전 자정", datetime.fromtimestamp(end) == datetime(2026, 10, 19))
     check("둘 다 0이면 보관할 것 없음", A.cutoff(now, 0, 0) is None and A.cutoff(now, 0, 7) == datetime(2026, 11, 11).timestamp())
+
+    # Invalid through values fail closed in both the purge cap and archive runner.
+    for value in (now - day, float("inf"), -1, now + 2*day, True, float("nan")):
+        A.save_state(data, {"through": value})
+        valid = value == now-day
+        check("through 검증: " + str(value), A.valid_through(value, now) == valid)
+        check("through 삭제 상한 검증: " + str(value), A.limit({"archiveTo": "fake:/x"}, data, log=lambda _: None, now=now) == (value if valid else 0.0))
+        if not valid:
+            called = []
+            result = A.run({"archiveTo": "fake:/x"}, data, wiki, (30, 180), now=now,
+                           log=lambda _: None, sender=lambda *a: called.append(a))
+            check("잘못된 through: 전송 금지·오류 기록", result == 0.0 and not called and "last_error" in A.load_state(data))
+    (data / A.STATE).write_text('{"through":1e999}')
+    check("JSON 1e999는 삭제 상한 0", A.limit({"archiveTo": "fake:/x"}, data, log=lambda _: None) == 0.0)
+    check("JSON 1e999는 전송 없이 오류 기록", A.run({"archiveTo": "fake:/x"}, data, wiki, (30, 180),
+          now=now, log=lambda _: None, sender=lambda *a: check("잘못된 상한으로 전송 금지", False)) == 0.0
+          and "last_error" in A.load_state(data))
+    (data / A.STATE).unlink()
 
     # 보내기 실패: through 그대로, 오류는 한 번만 적는다
     cfg = {"archiveTo": "samsung:/C:/arch"}
@@ -141,4 +161,16 @@ finally:
     shutil.rmtree(tmp, ignore_errors=True)
 
 print("\n모두 통과" if not failed else f"\n실패 {failed}건")
-sys.exit(1 if failed else 0)
+def load_tests(loader, tests, pattern):
+    import unittest
+    suite = unittest.TestSuite()
+    for name, ok, detail in checks:
+        def verify(ok=ok, detail=detail):
+            if not ok:
+                raise AssertionError(str(detail))
+        suite.addTest(unittest.FunctionTestCase(verify, description=name))
+    return suite
+
+
+if __name__ == "__main__":
+    sys.exit(1 if failed else 0)
