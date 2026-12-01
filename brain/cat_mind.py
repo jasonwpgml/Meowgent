@@ -1200,18 +1200,21 @@ class Mind:
         if not p.exists():
             return
         try:
-            db = sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=2)
-            if self.st["afk_cursor"] is None:   # 처음: 최근 12시간 자리 비움을 다시 훑어 언제부터 쉬지 않았는지 맞춘다
-                self.st["afk_cursor"] = db.execute("SELECT coalesce((SELECT min(id)-1 FROM events WHERE ts >= ?), (SELECT max(id) FROM events), 0)",
-                                                   (self.now() - 12 * 3600,)).fetchone()[0]
-            elif "last_event_ts" not in self.st:   # 공백을 세기 전 상태: 쉬지 않은 시작점부터 다시 훑어 그 사이 공백을 반영한다 (한 번만)
-                self.st["afk_cursor"] = db.execute("SELECT coalesce((SELECT min(id)-1 FROM events WHERE ts >= ?), (SELECT max(id) FROM events), 0)",
-                                                   (self.st["active_since"],)).fetchone()[0]
-            # 자리 비움만이 아니라 모든 기록의 시각을 본다: 기록이 끊긴 구간(앱이 꺼졌거나 맥이 잠든 동안)도 쉰 것으로 치려고
-            priv = "privacy" if any(r[1] == "privacy" for r in db.execute("PRAGMA table_info(events)")) else "'none'"
-            rows = db.execute(f"SELECT id, ts, source, payload, {priv} FROM events WHERE id > ? ORDER BY id",
-                              (self.st["afk_cursor"],)).fetchall()
-            db.close()
+            with closing(sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=2)) as db:
+                db.execute("BEGIN")
+                if self.st["afk_cursor"] is None:   # 처음: 최근 12시간 자리 비움을 다시 훑어 언제부터 쉬지 않았는지 맞춘다
+                    self.st["afk_cursor"] = db.execute("SELECT coalesce((SELECT min(id)-1 FROM events WHERE ts >= ?), (SELECT max(id) FROM events), 0)",
+                                                       (self.now() - 12 * 3600,)).fetchone()[0]
+                elif "last_event_ts" not in self.st:   # 공백을 세기 전 상태: 쉬지 않은 시작점부터 다시 훑어 그 사이 공백을 반영한다 (한 번만)
+                    self.st["afk_cursor"] = db.execute("SELECT coalesce((SELECT min(id)-1 FROM events WHERE ts >= ?), (SELECT max(id) FROM events), 0)",
+                                                       (self.st["active_since"],)).fetchone()[0]
+                cur_max = db.execute("SELECT coalesce(max(id), 0) FROM events").fetchone()[0]
+                if cur_max < self.st["afk_cursor"]:
+                    self.st["afk_cursor"] = 0
+                # 자리 비움만이 아니라 모든 기록의 시각을 본다: 기록이 끊긴 구간(앱이 꺼졌거나 맥이 잠든 동안)도 쉰 것으로 치려고
+                priv = "privacy" if any(r[1] == "privacy" for r in db.execute("PRAGMA table_info(events)")) else "'none'"
+                rows = db.execute(f"SELECT id, ts, source, payload, {priv} FROM events WHERE id > ? ORDER BY id",
+                                  (self.st["afk_cursor"],)).fetchall()
         except sqlite3.Error as e:
             log(f"actlog.db 읽기 실패: {e}")
             return

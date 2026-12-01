@@ -875,6 +875,18 @@ for reset in (False, True):
     check("AFK 초기화 뒤 새 행 처리", seen == [T0] and m.st["afk_cursor"] == 2)
     writer.close()
 
+# A replacement database starts numbering events at 1 again.
+m, clock, data = make(T0)
+m.st.update(afk_cursor=500, last_event_ts=T0-1)
+with sqlite3.connect(data / "actlog.db") as db:
+    db.execute("CREATE TABLE events(id INTEGER PRIMARY KEY, ts REAL, source TEXT, payload TEXT)")
+    db.execute("INSERT INTO events VALUES(1,?,'afk','{}')", (T0,))
+seen = []
+m.on_afk = lambda ts, away: seen.append(ts)
+m.read_afk()
+m.read_afk()
+check("DB 재생성 뒤 첫 AFK 행을 한 번만 처리", seen == [T0] and m.st["afk_cursor"] == 1)
+
 # Insert a row immediately AFTER fetchall, before any subsequent cursor query.
 from unittest.mock import patch
 m, clock, data = make(T0)

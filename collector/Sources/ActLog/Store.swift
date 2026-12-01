@@ -71,8 +71,9 @@ final class Store {
         path = dir.appendingPathComponent("actlog.db")
         do {
             guard sqlite3_open(path.path, &db) == SQLITE_OK else { throw initError() }
+            guard sqlite3_busy_timeout(db, 3000) == SQLITE_OK else { throw initError() }
             chmod(path.path, 0o600)
-            guard sqlite3_exec(db, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=3000;", nil, nil, nil) == SQLITE_OK,
+            guard sqlite3_exec(db, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;", nil, nil, nil) == SQLITE_OK,
                   sqlite3_exec(db, Store.schema, nil, nil, nil) == SQLITE_OK else { throw initError() }
             let sql = "INSERT INTO events(ts,mono,source,app,bundle,pid,window,url,payload,privacy) VALUES(?,?,?,?,?,?,?,?,?,?)"
             guard sqlite3_prepare_v2(db, sql, -1, &insert, nil) == SQLITE_OK, insert != nil else { throw initError() }
