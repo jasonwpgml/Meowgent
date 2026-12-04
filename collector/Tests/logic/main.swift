@@ -923,5 +923,58 @@ do {
     }
 }
 
+// agent-bridge 알림 가져오기 (BridgeInboxRules)
+do {
+    typealias B = BridgeInboxRules
+    let now = B.time("2026-12-02T12:00:00+09:00")!
+    let brief = """
+    ---
+    from: personal-assistant
+    to: grok-bot
+    kind: notification   # 알림
+    status: open
+    created_at: 2026-12-02T06:46:30+09:00
+    ---
+
+    # 2026-12-02(수) 아침 브리핑
+
+    ## 1. 주요 확인 사항
+    - **카드 결제** 확인 필요 sk-ant-api03-abcdefghijklmnopqrstuvwxyz0123
+    - 둘째 줄
+    """
+    let m = B.parse(brief)
+    check("머리말 읽기", m?.get("from") == "personal-assistant" && m?.get("kind") == "notification" && m?.title == "2026-12-02(수) 아침 브리핑")
+    check("알림은 to 가 봇이어도 가져옴", m.map { B.wants($0, name: "20261202-0640-morning-briefing.md", now: now) } == true)
+    let it = m.map { B.item($0, name: "20261202-0640-morning-briefing.md", repo: "o/agent-bridge", now: now) } ?? [:]
+    check("항목: id·종류·노랑", it["id"] as? String == "bridge-20261202-0640-morning-briefing" && it["kind"] as? String == "todo" && it["level"] as? String == "yellow")
+    check("항목: 제목·보낸 곳", it["text"] as? String == "2026-12-02(수) 아침 브리핑" && it["source"] as? String == "personal-assistant (agent-bridge)")
+    check("항목: 설명은 마크다운 떼고 키 가림", (it["detail"] as? String ?? "").hasPrefix("1. 주요 확인 사항\n카드 결제 확인 필요") && !(it["detail"] as? String ?? "").contains("sk-ant-api03"))
+    check("항목: 알림은 이틀 뒤 내림", it["expires"] as? Double == (it["created"] as? Double ?? 0) + 2 * 86400)
+    check("항목: GitHub 링크", it["url"] as? String == "https://github.com/o/agent-bridge/blob/main/tasks/inbox/20261202-0640-morning-briefing.md")
+    check("오래된 알림은 안 가져옴", m.map { B.wants($0, name: "x.md", now: now + 4 * 86400) } == false)
+
+    let req = B.parse("---\nid: a\nfrom: dot\nto: owner\nkind: request\npriority: high\ndue: 2026-12-05\nstatus: open\ncreated: 2026-12-02T10:00:00+09:00\n---\n첫 줄이 제목\n둘째 줄")!
+    check("주인에게 온 요청", B.wants(req, name: "20261202-1000-a.md", now: now))
+    let ri = B.item(req, name: "20261202-1000-a.md", repo: "o/b", now: now)
+    check("요청: 빨강·첫 줄 제목·마감", ri["level"] as? String == "red" && ri["text"] as? String == "첫 줄이 제목" && ri["detail"] as? String == "둘째 줄"
+          && ri["due"] as? Double == B.time("2026-12-05T23:59:00+09:00") && ri["expires"] == nil)
+    check("봇끼리 요청은 안 가져옴", !B.wants(B.parse("---\nfrom: doc-inbox\nto: quota-bot\nkind: request\nstatus: open\ncreated: 2026-12-02T10:00:00+09:00\n---\nx")!, name: "y.md", now: now))
+    check("닫힌 건 안 가져옴", !B.wants(B.parse("---\nto: owner\nstatus: done\ncreated: 2026-12-02T10:00:00+09:00\n---\nx")!, name: "y.md", now: now))
+    check("시각 없으면 파일 이름에서", B.created(B.parse("---\nto: me\n---\nx")!, name: "20261202-0640-z.md") == B.time("2026-12-02T06:40:00+09:00"))
+    check("머리말 없으면 nil", B.parse("# 그냥 글") == nil)
+    check("값: 따옴표·null", B.value(" \"a # b\" ") == "a # b" && B.value(" null") == nil && B.value(" ~ ") == nil)
+    check("id: 이상한 글자 바꿈", B.inboxID("2026 a/b.md") == "bridge-2026-a-b")
+
+    let list = B.listing([["type": "file", "name": "a.md", "sha": "1"], ["type": "file", "name": "README.md", "sha": "r"],
+                          ["type": "dir", "name": "d", "sha": "d"], ["type": "file", "name": "b.md", "sha": "2"]])
+    check("목록: md 파일만", list == ["a.md": "1", "b.md": "2"])
+    let p = B.plan(["a.md": "1", "b.md": "3", "c.md": "4"], states: ["a.md": .init(sha: "1", first: 0), "b.md": .init(sha: "2", first: 0), "z.md": .init(sha: "9", first: 0)])
+    check("계획: 새것·바뀐 것 받기, 사라진 것", p.fetch == ["c.md", "b.md"] && p.gone == ["z.md"])
+    check("기록 정리", B.prune(["old.md": .init(sha: "1", first: 0), "new.md": .init(sha: "1", first: now)], list: [:], now: now).keys.sorted() == ["new.md"])
+    check("다음 읽기 간격", B.nextDelay(failures: 0) == 300 && B.nextDelay(failures: 2) == 600 && B.nextDelay(failures: 9) == 3600)
+    check("이름이 오래된 파일은 받지 않음", B.tooOldByName("20261127-0640-x.md", now: now) && !B.tooOldByName("20261129-0640-x.md", now: now) && !B.tooOldByName("README.md", now: now))
+    check("저장소 설정", B.repo("o/agent-bridge") == "o/agent-bridge" && B.repo("o/../x") == nil && B.repo("a") == nil && B.repo("") == nil)
+}
+
 print(failed == 0 ? "\n모두 통과" : "\n실패 \(failed)건")
 exit(failed == 0 ? 0 : 1)

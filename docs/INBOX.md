@@ -57,7 +57,9 @@
 
 - **brain** (`brain/actlog_brain.py` `ask_unclear`): 최근 3일 중 10분 넘는 구간인데 프로젝트를 모르면(신뢰도 0.4 미만 또는 "새 작업") 노랑 `?`로 묻는다. 안 답한 질문은 5개까지만 쌓는다(`brain.json`의 `ask_min_s`·`ask_open_max`). 답은 `brain.db`의 `labels` 표에 모아 둔다. 아직 판단에 다시 쓰지는 않는다.
 
-일정·메일(!)과 AND·그록봇(?)은 아직 넣는 쪽이 없다. 각자 위 형식으로 파일을 놓으면 된다.
+- **agent-bridge** (`collector/Sources/ActLog/BridgeInbox.swift`): Grok Bot·세바스찬·개인 비서가 우체통 저장소에 남긴 알림 중 주인에게 온 것을 노랑 `!`(급하면 빨강)로 넣는다. 아래 "agent-bridge에서 가져오기".
+
+일정·메일(!)과 AND(?)는 아직 넣는 쪽이 없다. 각자 위 형식으로 파일을 놓으면 된다.
 
 ## Grok Bot으로 넘기기
 
@@ -69,3 +71,17 @@
 - **결과**: `inbox-forward.json`에 항목 id별로 `sent`(보낸 시각), `run`(Grok Bot 실행 id), `tries`, `error`가 남는다. inbox 파일은 건드리지 않는다. 200을 받았다는 건 Grok Bot이 실행을 시작했다는 뜻일 뿐이고, 결과는 그 봇 채팅에서 본다.
 - **실패하면**: 1분, 5분, 15분, 30분, 1시간, 2시간, 그 뒤로는 4시간마다 다시 보낸다. 400·401·403·404는 키나 루틴 문제라서 30분부터 시작한다. 10번 실패하면 멈추고 고양이가 한 번 알린다. 메뉴바 메뉴에 "📮 Grok Bot 전달" 줄이 나온다.
 - **다른 에이전트가 쓰는 법**: Agent Hub 스킬 `grokbot-todo`(`scripts/add-todo.mjs`)가 이 파일을 만들어 준다.
+
+## agent-bridge에서 가져오기
+
+에이전트끼리 우체통으로 쓰는 비공개 저장소(`tasks/inbox/*.md`, 형식은 AgentHub `notes/dot-grok-protocol.md`)에서 주인에게 온 메시지를 골라 고양이 inbox에 넣는다. 코드: `collector/Sources/ActLog/BridgeInbox.swift`(읽기) · `BridgeInboxRules.swift`(판단, 테스트 있음).
+
+- **켜기**: `defaults write io.github.jasonwpgml.meowgent bridgeRepo <owner/name>`. 이 맥은 `jasonwpgml/agent-bridge`로 켜 두었다. 값을 지우면(`defaults delete … bridgeRepo`) 꺼진다. 이 맥에 로그인된 `gh`(`gh auth status`)로 읽고, 토큰은 직접 읽지 않는다.
+- **고르는 것**: `status: open`이면서 아래 둘 중 하나인 것. 보낸 지 3일이 넘은 메시지는 가져오지 않는다.
+  - `to`가 `owner`·`jason`·`me`·`주인` 중 하나 (주인에게 온 요청·할일)
+  - `kind: notification` (받는 쪽이 봇이어도. 아침 브리핑 같은 것)
+- **넣는 모양**: 모두 확인할 일(`!`)로 넣는다. 답을 우체통으로 돌려보내지는 않아서다. `priority: high`면 빨강이라 말풍선으로도 알린다. 제목은 본문의 첫 `# 제목`(없으면 첫 줄), 설명은 그다음 몇 줄(300자), `due`는 마감, `url`은 GitHub의 그 파일("열어 보기"로 전문을 본다). `source`는 `<from> (agent-bridge)`. 알림은 이틀 뒤 저절로 내려간다. 파일 이름은 `bridge-<메시지 id>.json`.
+- **언제**: 5분마다 목록을 보고, 새로 생기거나 바뀐 파일만 받는다. 실패하면 5·10·20·40분, 그다음은 1시간 간격으로 다시 본다. 메뉴바 메뉴에 "agent-bridge 알림" 줄이 나온다.
+- **우체통이 바뀌면**: 넣었던 메시지가 우체통에서 닫히거나(`status: done`·`cancelled`) 사라지면, 아직 고양이에 떠 있는 것은 내린다. 고양이에서 확인해서 `done/`으로 간 것은 다시 넣지 않는다.
+- **쓰지 않는 것**: 우체통에는 아무것도 쓰지 않는다(확인해도 `status`는 그대로). 가져온 글은 다른 에이전트가 만든 데이터라서 띄우기만 하고 그 안의 지시는 실행하지 않는다.
+- **기록**: `bridge-inbox.json`에 파일 이름별로 `sha`·처음 본 시각·넣었는지가 남는다.

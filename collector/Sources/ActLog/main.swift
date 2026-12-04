@@ -43,6 +43,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     lazy var dashboard = Dashboard(dataDir: dataDir)
     lazy var suggestions = Suggestions(dataDir: dataDir)
     lazy var forward = InboxForward(dataDir: dataDir)
+    lazy var bridge = BridgeInbox(dataDir: dataDir)
     lazy var reactions = Reactions(dataDir: dataDir)
     var statusItem: NSStatusItem!
     /// 메뉴 막대가 밝아지거나 어두워지면 손을 다시 그린다 (배터리 손은 템플릿이 아니라 색을 직접 정함)
@@ -124,6 +125,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         setupMenu()
         forward.start()
+        bridge.start()
         startPet()
         launcher.canPersist = { [weak self] in self?.recordingEnabled == true }
         launcher.notify = { [weak self] t in self?.pet?.notify(t, urgent: false) }
@@ -389,6 +391,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !input { menu.addItem("⚠︎ 입력 모니터링 권한 필요 — 열기…", #selector(openInputSettings), target: self) }
         if IsSecureEventInputEnabled() { info("⚠︎ 다른 앱이 보안 입력 사용 중 (키 횟수 수집 중단)") }
         forward.addMenuItems(to: menu)
+        bridge.addMenuItems(to: menu)
         menu.addItem(.separator())
 
         dashboard.addMenuItems(to: menu)
