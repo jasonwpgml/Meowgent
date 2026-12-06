@@ -3,8 +3,13 @@ import Foundation
 /// BridgeInboxRules: 에이전트 우체통(agent-bridge 저장소 `tasks/inbox/*.md`)에서 주인에게 온 알림을 골라 고양이 inbox 항목으로 바꾸는 판단.
 /// 무엇을 가져올지 · 항목 모양 · 언제 다시 읽을지. 읽기(gh·파일)는 BridgeInbox.swift. 형식은 docs/INBOX.md "agent-bridge에서 가져오기"
 enum BridgeInboxRules {
-    /// `to` 가 이 중 하나면 주인에게 온 것 (대소문자 무시)
-    static let owners: Set<String> = ["owner", "jason", "j-son", "jsonjh", "me", "주인"]
+    /// `to` 가 이 중 하나면 주인에게 온 것 (대소문자 무시). 더 넣을 이름은 `bridgeOwners` 설정 (ownerNames)
+    static let owners: Set<String> = ["owner", "me", "주인"]
+
+    /// `bridgeOwners` 설정 값("이름1,이름2") → 기본 이름과 합친 소문자 집합
+    static func ownerNames(_ extra: String?) -> Set<String> {
+        owners.union((extra ?? "").split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces).lowercased() }.filter { !$0.isEmpty })
+    }
     /// 이보다 오래된 메시지는 가져오지 않는다 (처음 켤 때 밀린 브리핑이 쏟아지지 않게)
     static let maxAgeDays: Double = 3
     /// 알림(kind: notification)은 이만큼 지나면 고양이에서 내린다. 브리핑은 다음 날 새것이 온다
@@ -96,7 +101,7 @@ enum BridgeInboxRules {
     static func isOpen(_ m: Message) -> Bool { (m.get("status") ?? "open").lowercased() == "open" }
 
     /// 주인에게 보여 줄 것: 열려 있고, 주인에게 왔거나 알림(kind: notification)이고, 너무 오래되지 않은 것
-    static func wants(_ m: Message, name: String, now: Double, maxAge: Double = maxAgeDays) -> Bool {
+    static func wants(_ m: Message, name: String, now: Double, maxAge: Double = maxAgeDays, owners: Set<String> = owners) -> Bool {
         guard isOpen(m) else { return false }
         let to = (m.get("to") ?? "").lowercased()
         guard owners.contains(to) || (m.get("kind") ?? "").lowercased() == "notification" else { return false }

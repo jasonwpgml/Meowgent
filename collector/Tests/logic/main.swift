@@ -973,6 +973,8 @@ do {
     check("기록 정리", B.prune(["old.md": .init(sha: "1", first: 0), "new.md": .init(sha: "1", first: now)], list: [:], now: now).keys.sorted() == ["new.md"])
     check("다음 읽기 간격", B.nextDelay(failures: 0) == 300 && B.nextDelay(failures: 2) == 600 && B.nextDelay(failures: 9) == 3600)
     check("이름이 오래된 파일은 받지 않음", B.tooOldByName("20261127-0640-x.md", now: now) && !B.tooOldByName("20261129-0640-x.md", now: now) && !B.tooOldByName("README.md", now: now))
+    let named = B.parse("---\nto: Alex\nkind: request\nstatus: open\ncreated: 2026-12-02T10:00:00+09:00\n---\nx")!
+    check("주인 이름 더하기", !B.wants(named, name: "n.md", now: now) && B.wants(named, name: "n.md", now: now, owners: B.ownerNames(" alex , ")) && B.ownerNames(nil) == B.owners)
     check("저장소 설정", B.repo("o/agent-bridge") == "o/agent-bridge" && B.repo("o/../x") == nil && B.repo("a") == nil && B.repo("") == nil)
 }
 

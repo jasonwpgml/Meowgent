@@ -2,6 +2,7 @@ import AppKit
 
 /// 에이전트 우체통(agent-bridge 저장소)에서 주인에게 온 알림을 읽어 고양이 inbox 에 넣는다. 판단은 BridgeInboxRules.
 /// - 켜기: `defaults write io.github.jasonwpgml.meowgent bridgeRepo <owner/name>`. 값이 없으면 아무것도 안 읽는다.
+///   주인으로 볼 `to` 이름을 더하려면 `bridgeOwners` 에 쉼표로 (기본 owner·me·주인).
 /// - 읽기: 이 맥에 로그인된 `gh api` 로 `tasks/inbox` 목록을 5분마다 보고, 새로 생기거나 바뀐 파일만 받아 온다.
 ///   토큰은 직접 읽지 않는다 (gh 가 키체인에서 쓴다). 우체통에는 아무것도 쓰지 않는다.
 /// - 기록: `<데이터 폴더>/bridge-inbox.json` (파일 이름 → sha·처음 본 시각·고양이에 넣었는지).
@@ -159,7 +160,7 @@ final class BridgeInbox {
                 // 이미 넣은 메시지가 바뀜: 닫혔으면 내리고, 아직 고양이에 떠 있으면 새 내용으로
                 if !BridgeInboxRules.isOpen(m) { takeDown(name, why: "우체통에서 닫힘") }
                 else if FileManager.default.fileExists(atPath: inboxFile(name).path) { writeAtomic(out, to: inboxFile(name)) }
-            } else if BridgeInboxRules.wants(m, name: name, now: now), !FileManager.default.fileExists(atPath: doneFile(name).path) {
+            } else if BridgeInboxRules.wants(m, name: name, now: now, owners: BridgeInboxRules.ownerNames(UserDefaults.standard.string(forKey: "bridgeOwners"))), !FileManager.default.fileExists(atPath: doneFile(name).path) {
                 writeAtomic(out, to: inboxFile(name))
                 s.wrote = true
                 Log.write("agent-bridge: \(name) → 고양이 inbox (\(m.get("from") ?? "?") → \(m.get("to") ?? "?"))")
