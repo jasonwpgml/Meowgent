@@ -1052,7 +1052,7 @@ class Mind:
 
     def answer_codedone(self, cd, ans):
         tid = str(cd.get("task", ""))
-        self.journal("user", f"(끝난 코딩 작업에) " + (str(ans) if ans else "답 안 하고 넘김"), kind="answer")
+        self.journal("user", "(끝난 코딩 작업에) " + (str(ans) if ans else "답 안 하고 넘김"), kind="answer")
         if ans == MERGE:
             ok, msg = self.tasks.merge(tid)
         elif ans == DISCARD:
@@ -1462,7 +1462,7 @@ class Mind:
             "- 코딩 저장소: " + (", ".join(repos) or "없음 (code 를 쓰지 않는다)")
             + ". 도구: " + (", ".join(f"{a}={code_tasks.AGENTS[a]}" for a in agents) or "없음")
             + ". code 의 detail 은 그 도구가 대화 없이 혼자 할 수 있게 목표·고칠 곳·끝난 기준을 구체적으로 쓴다. 저장소나 할 일이 애매하면 code 대신 되묻는다.",
-            *([f"- 지금 돌고 있는 코딩 작업: " + "; ".join(f"{t['agent_name']} · {t['repo']} · {clip(t['task'], 40)}" for t in running)] if running else []),
+            *(["- 지금 돌고 있는 코딩 작업: " + "; ".join(f"{t['agent_name']} · {t['repo']} · {clip(t['task'], 40)}" for t in running)] if running else []),
             "",
         ]
 

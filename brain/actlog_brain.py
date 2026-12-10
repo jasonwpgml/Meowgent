@@ -17,7 +17,7 @@ import time
 import urllib.error
 import urllib.request
 from collections import Counter
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
@@ -844,7 +844,7 @@ def status():
     ms = db.execute("SELECT avg(ms) FROM (SELECT DISTINCT episode_id, ms FROM decisions WHERE ts >= ?)", (day0,)).fetchone()[0]
     print(f"오늘 구간 {n}개, 판단 완료 {judged or 0}개, Clef 평균 {int(ms or 0)}ms")
     for q in ("activity", "project"):
-        rows = db.execute(f"SELECT answer, count(*), round(avg(confidence),2) FROM decisions d JOIN episodes e ON e.id=d.episode_id WHERE question=? AND e.start>=? GROUP BY answer ORDER BY 2 DESC", (q, day0)).fetchall()
+        rows = db.execute("SELECT answer, count(*), round(avg(confidence),2) FROM decisions d JOIN episodes e ON e.id=d.episode_id WHERE question=? AND e.start>=? GROUP BY answer ORDER BY 2 DESC", (q, day0)).fetchall()
         print(f"  {q}: " + ", ".join(f"{a} {c}개(신뢰 {conf})" for a, c, conf in rows))
 
 
