@@ -211,7 +211,7 @@ def log(msg):
         MIND.mkdir(parents=True, exist_ok=True)
         if LOG.exists() and LOG.stat().st_size > 2_000_000:
             LOG.replace(LOG.with_suffix(".log.1"))
-        with open(LOG, "a") as f:
+        with open(LOG, "a", encoding="utf-8") as f:
             f.write(line)
         os.chmod(LOG, 0o600)
     except OSError:
@@ -222,23 +222,26 @@ def append_private(path: Path, obj):
     """jsonl 한 줄 덧붙이기 (파일 0600)"""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-    with os.fdopen(fd, "a") as f:
+    with os.fdopen(fd, "a", encoding="utf-8") as f:
         f.write(json.dumps(obj, ensure_ascii=False) + "\n")
 
 
 def write_private(path: Path, text: str):
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name("." + path.name + ".tmp")
-    tmp.write_text(text)
+    tmp.write_text(text, encoding="utf-8")
     os.chmod(tmp, 0o600)
     tmp.replace(path)
 
 
 def read_json(path, default):
     try:
-        return json.loads(path.read_text())
-    except (OSError, json.JSONDecodeError):
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):   # ValueError: 깨진 JSON · UTF-8 이 아닌 글자
         return default
+    if isinstance(default, (dict, list)) and not isinstance(data, type(default)):
+        return default   # {} 를 기대한 곳에 null·목록이 오면 .get 에서 죽는다
+    return data
 
 
 # 같은 요청 반복 (on_prompt): 15분 안에 비슷한(글자 60% 넘게 같은) 요청이 앞에 둘 넘게 있으면
@@ -339,9 +342,10 @@ class Situation:
 
 def read_summary(s):
     try:
-        return json.loads(s or "{}")
-    except json.JSONDecodeError:
+        o = json.loads(s or "{}")
+    except (json.JSONDecodeError, TypeError):
         return {}
+    return o if isinstance(o, dict) else {}   # null·목록·숫자 한 줄이면 빈 것으로 (.get 에서 죽지 않게)
 
 
 def yes(d, q, conf):
@@ -458,7 +462,7 @@ class Codex:
         """tools: 이번 한 번 켤 도구 (web·read·write). config.toml 은 모두 꺼 두고 여기서만 켠다"""
         self.work.mkdir(parents=True, exist_ok=True)
         schema_path = self.work / "schema.json"
-        schema_path.write_text(json.dumps(schema, ensure_ascii=False))
+        schema_path.write_text(json.dumps(schema, ensure_ascii=False), encoding="utf-8")
         out = self.work / "last.json"
         out.unlink(missing_ok=True)
         # --ephemeral 을 쓰지 않는다: 세션 기록에만 한도(rate_limits)가 남는다. 기록은 prune_sessions 가 하루 뒤 지운다
@@ -501,7 +505,7 @@ class Codex:
         self.proc, self.job = None, None
         res = read_json(self.work / "last.json", None) if code == 0 else None
         if res is None:
-            tail = (self.work / "codex.err").read_text(errors="replace")[-400:] if (self.work / "codex.err").exists() else ""
+            tail = (self.work / "codex.err").read_text(encoding="utf-8", errors="replace")[-400:] if (self.work / "codex.err").exists() else ""
             log(f"Codex 실패 (code {code}): {clip(tail, 400)}")
             job = {**job, "limited": bool(LIMIT_WORDS.search(tail)), "net": bool(NET_WORDS.search(tail))}
         return job, res, took
@@ -511,7 +515,7 @@ class Codex:
         files = sorted((self.home / "sessions").glob("**/rollout-*.jsonl"), key=lambda f: f.stat().st_mtime, reverse=True)
         for f in files[:5]:
             try:
-                lines = f.read_text(errors="replace").splitlines()
+                lines = f.read_text(encoding="utf-8", errors="replace").splitlines()
             except OSError:
                 continue
             for line in reversed(lines):
@@ -643,7 +647,7 @@ def improve_report(data, now, days=7):
     ns = []
     p = data / "notices.jsonl"
     if p.exists():
-        for line in p.read_text(errors="replace").splitlines():
+        for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
             o = read_json_str(line)
             if isinstance(o.get("ts"), (int, float)) and o["ts"] >= cut and isinstance(o.get("text"), str):
                 ns.append(o)
@@ -673,7 +677,7 @@ def improve_report(data, now, days=7):
         counts[k] = counts.get(k, 0) + 1
     top = [kv for kv in sorted(counts.items(), key=lambda kv: -kv[1]) if kv[1] >= 2][:12]   # 한 번뿐인 말은 넣지 않는다
     dp = data / "mind/decisions.jsonl"
-    decs = [d for d in map(read_json_str, dp.read_text(errors="replace").splitlines() if dp.exists() else []) if d.get("ts", 0) >= cut]
+    decs = [d for d in map(read_json_str, dp.read_text(encoding="utf-8", errors="replace").splitlines() if dp.exists() else []) if d.get("ts", 0) >= cut]
     outcomes, trigs = {}, {}
     for d in decs:
         outcomes[d.get("outcome", "?")] = outcomes.get(d.get("outcome", "?"), 0) + 1
@@ -773,11 +777,11 @@ class Memory:
     # 대화 요약
     def episodes(self):
         p = self.dir / "episodes.jsonl"
-        return [read_json_str(s) for s in p.read_text().splitlines() if s.strip()] if p.exists() else []
+        return [read_json_str(s) for s in p.read_text(encoding="utf-8", errors="replace").splitlines() if s.strip()] if p.exists() else []
 
     def add_episode(self, ep):
         p = self.dir / "episodes.jsonl"
-        with open(p, "a") as f:
+        with open(p, "a", encoding="utf-8") as f:
             f.write(json.dumps(ep, ensure_ascii=False) + "\n")
         os.chmod(p, 0o600)
 
@@ -866,7 +870,7 @@ class Mind:
         if not self.cfg["code_repos"]:   # install.sh 가 남긴 이 저장소 경로 (개발 중엔 이 파일의 저장소)
             here = Path(__file__).resolve()
             mark = here.with_name("repo_path")
-            repo = Path(mark.read_text().strip()) if mark.exists() else here.parent.parent
+            repo = Path(mark.read_text(encoding="utf-8").strip()) if mark.exists() else here.parent.parent
             if (repo / ".git").exists():
                 self.cfg["code_repos"] = {repo.name: str(repo)}
         self.tasks = code_tasks.Tasks(self.dir, self.cfg, now, log)
@@ -903,7 +907,7 @@ class Mind:
     def journal(self, role, text, **extra):
         line = json.dumps({"ts": self.now(), "role": role, "text": text, **extra}, ensure_ascii=False) + "\n"
         p = self.dir / "conversation.jsonl"
-        with open(p, "a") as f:
+        with open(p, "a", encoding="utf-8") as f:
             f.write(line)
         os.chmod(p, 0o600)
 
@@ -924,7 +928,7 @@ class Mind:
     def muted(self, trig):
         """앱 말풍선 메뉴의 🔇 로 끈 신호인가 (muted.json 의 "mind:<신호>", 다음 아침까지)"""
         try:
-            until = json.loads((self.data / "muted.json").read_text()).get(f"mind:{trig}", 0)
+            until = json.loads((self.data / "muted.json").read_text(encoding="utf-8-sig")).get(f"mind:{trig}", 0)
         except (OSError, ValueError, AttributeError):
             return False
         return isinstance(until, (int, float)) and until > self.now()
@@ -1401,7 +1405,7 @@ class Mind:
         return out
 
     def prompt(self, ctx, task, kind="proactive", model="", effort="", tools=(), query=None):
-        persona = (self.dir / "persona.md").read_text() if (self.dir / "persona.md").exists() else DEFAULT_PERSONA
+        persona = (self.dir / "persona.md").read_text(encoding="utf-8-sig", errors="replace") if (self.dir / "persona.md").exists() else DEFAULT_PERSONA
         b = {**DEFAULT_CONFIG["budget"], **self.cfg["budget"]}
         sess = self.session()
         note = (self.st.get("note") or {}).get("text") if sess and (self.st.get("note") or {}).get("start") == sess[0]["ts"] else None
@@ -1678,13 +1682,13 @@ class Mind:
         cut = min(self.now() - self.cfg["keep_days"] * 86400, self.st.get("exported_until", 0), self.st.get("digested_until", 0))
         p = self.dir / "conversation.jsonl"
         if p.exists():
-            lines = p.read_text().splitlines()
+            lines = p.read_text(encoding="utf-8", errors="replace").splitlines()
             keep = [s for s in lines if (read_json_str(s).get("ts") or 0) > cut]
             if len(keep) < len(lines):
                 write_private(p, "".join(s + "\n" for s in keep))
         d = self.dir / "decisions.jsonl"
         if d.exists():
-            lines = d.read_text().splitlines()
+            lines = d.read_text(encoding="utf-8", errors="replace").splitlines()
             if len(lines) > 3000:
                 write_private(d, "".join(s + "\n" for s in lines[-3000:]))
         for f in (self.dir / "transcripts").glob("*.jsonl") if (self.dir / "transcripts").exists() else []:
@@ -1804,19 +1808,24 @@ def conversation(mind_dir, n=12):
     if not p.exists():
         return []
     out = []
-    for line in p.read_text().splitlines()[-n:]:
+    for line in p.read_text(encoding="utf-8", errors="replace").splitlines()[-n:]:
         try:
-            out.append(json.loads(line))
+            o = json.loads(line)
         except json.JSONDecodeError:
-            pass
+            continue
+        # 쓰다 끊긴 줄·모양이 다른 줄은 건너뛴다 (읽는 쪽이 c["ts"]·c["role"]·c["text"] 를 바로 쓴다)
+        if (isinstance(o, dict) and isinstance(o.get("ts"), (int, float)) and not isinstance(o.get("ts"), bool)
+                and isinstance(o.get("role"), str) and "text" in o):
+            out.append(o)
     return out
 
 
 def read_json_str(s):
     try:
-        return json.loads(s or "{}")
-    except json.JSONDecodeError:
+        o = json.loads(s or "{}")
+    except (json.JSONDecodeError, TypeError):
         return {}
+    return o if isinstance(o, dict) else {}   # null·목록·숫자 한 줄이면 빈 것으로 (.get 에서 죽지 않게)
 
 
 # ───────────────────────── 실행 ─────────────────────────

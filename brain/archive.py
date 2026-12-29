@@ -12,6 +12,7 @@ import gzip
 import hashlib
 import io
 import json
+import math
 import os
 import re
 import socket
@@ -47,7 +48,7 @@ def enabled(cfg):
 
 def load_state(data):
     try:
-        s = json.loads((Path(data) / STATE).read_text())
+        s = json.loads((Path(data) / STATE).read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         return {}
     return s if isinstance(s, dict) else {}
@@ -57,8 +58,13 @@ def limit(cfg, data):
     """지워도 되는 시각의 상한. 보관을 안 켰으면 None, 켰는데 아직 보관한 게 없으면 0"""
     if not enabled(cfg):
         return None
-    t = load_state(data).get("through")
-    return float(t) if isinstance(t, (int, float)) and not isinstance(t, bool) else 0.0
+    return _through(load_state(data))
+
+
+def _through(state):
+    """archive.json 의 through. 숫자가 아니거나 NaN·무한대면 0 (아직 보관한 게 없는 것으로 보고 지우기를 막는다)"""
+    t = state.get("through")
+    return float(t) if isinstance(t, (int, float)) and not isinstance(t, bool) and math.isfinite(t) else 0.0
 
 
 def cutoff(now, content, total):
@@ -102,7 +108,7 @@ def records(data, wiki, start, end):
     if tl.is_dir():
         for f in sorted(tl.glob("*.md")):
             if re.fullmatch(r"\d{4}-\d{2}-\d{2}", f.stem) and lo <= f.stem < hi:
-                yield {"kind": "timeline", "date": f.stem, "text": f.read_text(errors="replace")}
+                yield {"kind": "timeline", "date": f.stem, "text": f.read_text(encoding="utf-8", errors="replace")}
 
 
 def export(data, wiki, start, end, out, now):
@@ -139,7 +145,7 @@ def send(local, host, path, name, run=subprocess.run):
             lines.append(f'-mkdir "{p}"')
     lines += [f'put "{local}" "{remote}"', f'get "{remote}" "{back}"']
     batch = local.with_name("sftp-batch")
-    batch.write_text("\n".join(lines) + "\n")
+    batch.write_text("\n".join(lines) + "\n", encoding="utf-8")
     try:
         r = run(["sftp", "-q", "-b", str(batch), "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", host],
                 capture_output=True, text=True, timeout=900)
@@ -157,7 +163,7 @@ def send(local, host, path, name, run=subprocess.run):
 def save_state(data, state):
     p = Path(data) / STATE
     tmp = p.with_name(p.name + ".tmp")
-    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=1))
+    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding="utf-8")
     os.replace(tmp, p)
 
 
@@ -171,8 +177,7 @@ def run(cfg, data, wiki, days, now=None, log=print, sender=send):
     now = now or time.time()
     end = cutoff(now, *days)
     state = load_state(data)
-    start = state.get("through", 0)
-    start = float(start) if isinstance(start, (int, float)) and not isinstance(start, bool) else 0.0
+    start = _through(state)
     if end is None or end <= start:
         return 0
     fmt = lambda t: datetime.fromtimestamp(t).strftime("%Y%m%d") if t > 0 else "start"

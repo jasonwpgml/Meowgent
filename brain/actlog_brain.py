@@ -9,6 +9,7 @@
 """
 import hashlib
 import json
+import math
 import os
 import re
 import sqlite3
@@ -91,7 +92,7 @@ def log(msg):
     try:
         if LOG.exists() and LOG.stat().st_size > 5_000_000:
             LOG.replace(LOG.with_suffix(".log.1"))
-        with open(LOG, "a") as f:
+        with open(LOG, "a", encoding="utf-8") as f:
             f.write(line)
     except OSError:
         pass
@@ -100,7 +101,7 @@ def log(msg):
 def collector_config(path=None):
     """수집기 config.json (보존 기간·보관할 곳). 없거나 깨졌으면 빈 dict"""
     try:
-        c = json.loads((path or DATA / "config.json").read_text())
+        c = json.loads((path or DATA / "config.json").read_text(encoding="utf-8-sig"))   # 메모장 등이 붙인 BOM 도 읽는다
     except (OSError, ValueError):
         c = {}
     return c if isinstance(c, dict) else {}
@@ -109,28 +110,30 @@ def collector_config(path=None):
 def retention(path=None, cfg=None):
     """수집기 config.json 의 보존 기간 (글 내용 일수, 전체 일수). 0 = 안 지움. 수집기(Config)와 같은 기본값"""
     c = collector_config(path) if cfg is None else cfg
-    pick = lambda k, d: int(c[k]) if isinstance(c.get(k), (int, float)) and not isinstance(c.get(k), bool) else d
+    pick = lambda k, d: int(c[k]) if isinstance(c.get(k), (int, float)) and not isinstance(c.get(k), bool) and math.isfinite(c[k]) else d
     return pick("contentRetentionDays", 30), pick("retentionDays", 180)
 
 
 def load_json(path, default):
     if path.exists():
         try:
-            data = json.loads(path.read_text())
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
+            if isinstance(default, dict) and not isinstance(data, dict):
+                raise ValueError("JSON 객체({...})가 아니다")
             if isinstance(default, dict) and isinstance(data, dict) and path == CONFIG:
                 return {**default, **data}
             return data
-        except (OSError, json.JSONDecodeError) as e:
+        except (OSError, ValueError) as e:   # ValueError: 깨진 JSON · UTF-8 이 아닌 글자 · 모양이 다른 값
             log(f"{path.name} 읽기 실패, 기본값 사용: {e}")
             return default
-    path.write_text(json.dumps(default, ensure_ascii=False, indent=2))
+    path.write_text(json.dumps(default, ensure_ascii=False, indent=2), encoding="utf-8")
     return default
 
 
 def write_atomic(path: Path, text: str):
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(text)
+    tmp.write_text(text, encoding="utf-8")
     tmp.replace(path)
 
 
@@ -578,6 +581,8 @@ class Brain:
                 p = json.loads(row[7] or "{}")
             except json.JSONDecodeError:
                 p = {}
+            if not isinstance(p, dict):   # payload 가 null·목록·글자면 빈 것으로 (p.get 에서 죽으면 같은 줄에서 계속 죽는다)
+                p = {}
             self.seg.feed((*row[:7], p, row[8]))
             cursor = row[0]
         if rows:
@@ -640,7 +645,7 @@ class Brain:
         done = INBOX / "done"
         for f in done.glob("brain-ep-*.json") if done.exists() else []:
             try:
-                o = json.loads(f.read_text())
+                o = json.loads(f.read_text(encoding="utf-8-sig"))
                 eid = int(o["episode_id"])
             except (OSError, ValueError, KeyError, TypeError):
                 continue

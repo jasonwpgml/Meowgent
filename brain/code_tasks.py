@@ -68,17 +68,26 @@ def sandbox_profile(agent, wt, data_dir=None):
             f'(deny file-read* {secrets}){data}(allow file-read-data (subpath "{q(wt)}"))(allow file-read* (subpath "{q(wt)}"))')
 
 
+TASK_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")   # start() 가 만드는 모양 (날짜-시각-도구). 경로 글자는 없다
+
+
+def valid_task(t):
+    """task.json 이 깨졌거나 모양이 다르면 없는 작업으로 친다 (하나 때문에 목록 전체가 죽지 않게)"""
+    return (isinstance(t, dict) and isinstance(t.get("id"), str) and isinstance(t.get("state"), str)
+            and isinstance(t.get("created"), (int, float)) and not isinstance(t.get("created"), bool))
+
+
 def write_private(path: Path, text: str):
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name("." + path.name + ".tmp")
-    tmp.write_text(text)
+    tmp.write_text(text, encoding="utf-8")
     os.chmod(tmp, 0o600)
     tmp.replace(path)
 
 
 def read_json(path, default):
     try:
-        return json.loads(Path(path).read_text())
+        return json.loads(Path(path).read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         return default
 
@@ -135,9 +144,9 @@ def command(agent, bin_path, prompt, wt, last):
 def final_message(d: Path):
     """에이전트 마지막 답: codex 는 -o 파일, 나머지는 stdout JSON 의 result/text, 아니면 stdout 끝부분"""
     last = d / "last.txt"
-    if last.exists() and last.read_text(errors="replace").strip():
-        return last.read_text(errors="replace").strip()
-    out = (d / "stdout.txt").read_text(errors="replace") if (d / "stdout.txt").exists() else ""
+    if last.exists() and last.read_text(encoding="utf-8", errors="replace").strip():
+        return last.read_text(encoding="utf-8", errors="replace").strip()
+    out = (d / "stdout.txt").read_text(encoding="utf-8", errors="replace") if (d / "stdout.txt").exists() else ""
     for chunk in [out.strip(), *reversed(out.strip().splitlines())]:
         try:
             o = json.loads(chunk)
@@ -177,10 +186,13 @@ class Tasks:
         if not self.dir.exists():
             return []
         items = [read_json(f, None) for f in self.dir.glob("*/task.json")]
-        return sorted((t for t in items if t), key=lambda t: t["created"])
+        return sorted((t for t in items if valid_task(t)), key=lambda t: t["created"])
 
     def get(self, tid):
-        return read_json(self.dir / tid / "task.json", None)
+        if not isinstance(tid, str) or not TASK_ID.fullmatch(tid):   # inbox 답에서 온 값: tasks/ 밖(../)을 가리키지 못하게
+            return None
+        t = read_json(self.dir / tid / "task.json", None)
+        return t if valid_task(t) else None
 
     def save(self, t):
         write_private(self.dir / t["id"] / "task.json", json.dumps(t, ensure_ascii=False, indent=2))
@@ -228,7 +240,7 @@ class Tasks:
                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         t = {"id": tid, "agent": agent, "agent_name": AGENTS[agent], "repo": repo_name, "repo_path": str(repo),
              "base": base, "branch": branch, "worktree": str(wt), "gitdir": gitdir,
-             "git_link": (wt / ".git").read_text(), "task": task, "request": request,
+             "git_link": (wt / ".git").read_text(encoding="utf-8"), "task": task, "request": request,
              "state": "running", "pid": proc.pid, "created": self.now(), "started": self.now()}
         self.save(t)
         self.log(f"코딩 작업 시작: {tid} {repo_name} ({AGENTS[agent]})")
@@ -257,7 +269,7 @@ class Tasks:
             t["ended"] = self.now()
             t["summary"] = clip(final_message(d), 800)
             if t["state"] != "done":
-                err = (d / "stderr.log").read_text(errors="replace")[-300:] if (d / "stderr.log").exists() else ""
+                err = (d / "stderr.log").read_text(encoding="utf-8", errors="replace")[-300:] if (d / "stderr.log").exists() else ""
                 t["error"] = clip(err, 300)
             t["files"], t["stat"] = self.commit(t)
             self.save(t)
@@ -274,8 +286,8 @@ class Tasks:
     def commit(self, t):
         """worktree 의 바뀐 것을 커밋. (바뀐 파일 수, diff --stat 끝 줄)"""
         try:
-            link = (Path(t["worktree"]) / ".git").read_text()
-        except OSError:
+            link = (Path(t["worktree"]) / ".git").read_text(encoding="utf-8")
+        except (OSError, ValueError):   # ValueError: 에이전트가 UTF-8 이 아닌 걸 써 넣음
             link = None
         if not t.get("gitdir") or link != t.get("git_link"):   # 에이전트가 .git 연결을 바꿨으면 그 git 폴더를 믿지 않는다
             t["error"] = clip(((t.get("error") or "") + " worktree 의 .git 이 바뀌어 커밋하지 않았다").strip(), 300)

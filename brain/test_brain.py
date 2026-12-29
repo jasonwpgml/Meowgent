@@ -92,11 +92,11 @@ episode(4, 20, "other", 0.8)     # 새 작업 → 묻는다
 b.ask_unclear(now)
 asked = sorted(f.name for f in B.INBOX.glob("*.json"))
 check("길고 모르는 구간만 질문", asked == ["brain-ep-1.json", "brain-ep-4.json"], asked)
-q = json.loads((B.INBOX / "brain-ep-1.json").read_text())
+q = json.loads((B.INBOX / "brain-ep-1.json").read_text(encoding="utf-8"))
 check("질문 형식", q["kind"] == "ask" and q["level"] == "yellow" and q["choices"][0] == {"id": "meowgent", "label": "Meowgent 만들기"} and "질문1" in q["detail"], q)
 (B.INBOX / "done").mkdir()
 q.update(answer="meowgent", resolved=now)
-(B.INBOX / "done" / "brain-ep-1.json").write_text(json.dumps(q))
+(B.INBOX / "done" / "brain-ep-1.json").write_text(json.dumps(q), encoding="utf-8")
 (B.INBOX / "brain-ep-1.json").unlink()
 b.ask_unclear(now + 61)
 check("답은 labels 로", b.db.execute("SELECT answer FROM labels WHERE episode_id=1").fetchall() == [("meowgent",)])
@@ -128,14 +128,14 @@ for f in B.INBOX.glob("brain-ep-*.json"):
     f.unlink()
 b.next_ask = 0
 b.ask_unclear(now + 120)
-q = json.loads((B.INBOX / "brain-ep-70.json").read_text())
+q = json.loads((B.INBOX / "brain-ep-70.json").read_text(encoding="utf-8"))
 check("민감 구간 질문에는 창 제목·입력 글 없음", "KB" not in json.dumps(q, ensure_ascii=False) and "계좌번호" not in q["detail"], q["detail"])
 
 # 보존 기간
 b.wiki = B.INBOX.parent / "wiki"
 (b.wiki / "timeline").mkdir(parents=True)
 for d in ("2020-01-01", "2999-01-01"):
-    (b.wiki / "timeline" / f"{d}.md").write_text("x")
+    (b.wiki / "timeline" / f"{d}.md").write_text("x", encoding="utf-8")
 b.db.execute("INSERT INTO episodes(id,start,end,status,summary) VALUES(90,?,?,'closed','{}')", (now - 40 * 86400, now - 40 * 86400 + 60))
 b.db.execute("INSERT INTO episodes(id,start,end,status,summary) VALUES(91,?,?,'closed','{}')", (now - 200 * 86400, now - 200 * 86400 + 60))
 b.db.execute("INSERT INTO decisions VALUES(91,?,?,?,?,?,?,?,?)", (B.QSET, "project", "x", 1, "{}", now, 0, 1))
@@ -152,8 +152,96 @@ check("보존 기간: 180일 지난 구간·판단은 지움", b.db.execute("SEL
       and b.db.execute("SELECT count(*) FROM decisions WHERE episode_id=91").fetchone() == (0,))
 check("보존 기간: 오래된 타임라인만 지움", sorted(f.stem for f in (b.wiki / "timeline").glob("*.md")) == ["2999-01-01"])
 cfg = B.INBOX.parent / "config.json"
-cfg.write_text('{"contentRetentionDays": 0, "retentionDays": 7}')
+cfg.write_text('{"contentRetentionDays": 0, "retentionDays": 7}', encoding="utf-8")
 check("보존 기간 설정 읽기", B.retention(cfg) == (0, 7) and B.retention(B.INBOX.parent / "없음.json") == (30, 180))
 
+# 깨진 입력: payload 가 객체가 아니어도(null·목록·글자) ingest 가 죽지 않고 커서가 끝까지 간다
+tmpd = Path(tempfile.mkdtemp())
+ev = sqlite3.connect(tmpd / "actlog.db")
+ev.execute("CREATE TABLE events (id INTEGER PRIMARY KEY, ts REAL, source TEXT, app TEXT, bundle TEXT, window TEXT, url TEXT, payload TEXT, privacy TEXT)")
+for i, (src, payload) in enumerate([("app", "null"), ("afk", "[1]"), ("text", '"글자"'), ("text", "{깨짐"), ("activity", "3"),
+                                    ("text", json.dumps({"text": "정상 입력"}))], 1):
+    ev.execute("INSERT INTO events VALUES(?,?,?,?,?,?,?,?,?)", (i, now + i, src, "Claude", CL, "Claude", None, payload, "none"))
+ev.commit()
+b2 = B.Brain.__new__(B.Brain)
+b2.cfg, b2.projects, b2.open_row, b2.dirty = CFG, {}, None, False
+b2.db = sqlite3.connect(":memory:")
+b2.db.executescript(B.SCHEMA)
+b2.ev = ev
+b2.seg = B.Segmenter(CFG, b2._closed)
+try:
+    n = b2.ingest()
+    check("payload 가 객체가 아니어도 ingest 가 안 죽음", n == 6 and b2.get("cursor") == "6" and any(t[1] == "정상 입력" for t in b2.seg.ep.texts),
+          (n, b2.get("cursor")))
+except Exception as e:  # noqa: BLE001
+    check("payload 가 객체가 아니어도 ingest 가 안 죽음", False, f"{type(e).__name__}: {e}")
+
+# 설정 파일: BOM 이 붙어도 읽고, 숫자가 아닌 값(NaN·무한대·true)은 기본값
+cfg.write_bytes(b"\xef\xbb\xbf" + '{"contentRetentionDays": 3, "retentionDays": 9, "archiveTo": "집:/보관"}'.encode("utf-8"))
+check("BOM 붙은 config.json 도 읽음 (보관 설정이 빠지면 보관 없이 지운다)",
+      B.retention(cfg) == (3, 9) and B.collector_config(cfg).get("archiveTo") == "집:/보관", B.collector_config(cfg))
+cfg.write_text('{"contentRetentionDays": NaN, "retentionDays": Infinity}', encoding="utf-8")
+check("보존 기간이 NaN·무한대면 기본값", B.retention(cfg) == (30, 180))
+check("보존 기간이 true 면 기본값", B.retention(cfg={"contentRetentionDays": True, "retentionDays": "7"}) == (30, 180))
+cfg.write_bytes(b"\xff\xfe{\x00")
+check("UTF-8 이 아닌 config.json 은 빈 설정", B.collector_config(cfg) == {})
+
+# brain.json·projects.json: 깨졌거나 모양이 달라도 기본값으로 뜬다 (전에는 UTF-8 이 아니면 죽었다)
+pj = B.INBOX.parent / "projects.json"
+for name, raw in (("UTF-8 아님", b"\xff\xfe\x00"), ("목록", b"[1, 2]"), ("null", b"null"), ("깨진 JSON", b"{")):
+    pj.write_bytes(raw)
+    try:
+        got = B.load_json(pj, {"a": "b"})
+    except Exception as e:  # noqa: BLE001
+        got = f"{type(e).__name__}: {e}"
+    check(f"projects.json 이 {name}이어도 기본값", got == {"a": "b"}, got)
+pj.write_bytes(b"\xef\xbb\xbf" + '{"고양이": "묘전트: 설명"}'.encode("utf-8"))
+check("BOM 붙은 projects.json 도 읽음", B.load_json(pj, {}) == {"고양이": "묘전트: 설명"})
+pj.unlink()
+B.load_json(pj, {"한글": "값"})
+check("처음 만드는 설정 파일은 UTF-8", json.loads(pj.read_bytes().decode("utf-8")) == {"한글": "값"})
+B.write_atomic(pj, "❓ 한글 — 줄표")
+check("write_atomic 은 UTF-8 (cp949 에 없는 글자도)", pj.read_bytes().decode("utf-8") == "❓ 한글 — 줄표")
+
+# inbox 답 파일이 깨졌거나 BOM 이 붙어도: 깨진 건 건너뛰고 BOM 은 읽는다
+dn = B.INBOX / "done"
+(dn / "brain-ep-4.json").write_bytes(b"\xef\xbb\xbf" + json.dumps({"episode_id": 4, "answer": "meowgent"}).encode())
+(dn / "brain-ep-900.json").write_bytes(b"\xff\xfe")
+(dn / "brain-ep-901.json").write_text("[1]", encoding="utf-8")
+(dn / "brain-ep-902.json").write_text('{"episode_id": "x", "answer": "a"}', encoding="utf-8")
+b.next_ask = 0
+try:
+    b.ask_unclear(now + 300)
+    check("깨진 답 파일은 건너뛰고 BOM 붙은 답은 읽음", b.db.execute("SELECT answer FROM labels WHERE episode_id=4").fetchall() == [("meowgent",)]
+          and b.db.execute("SELECT count(*) FROM labels").fetchone() == (2,))
+except Exception as e:  # noqa: BLE001
+    check("깨진 답 파일은 건너뛰고 BOM 붙은 답은 읽음", False, f"{type(e).__name__}: {e}")
+
+# 민감 구간: now.md·타임라인에 창 제목·입력·검색어가 안 나간다 (진행 중인 구간도)
+b3 = B.Brain.__new__(B.Brain)
+b3.cfg, b3.projects, b3.dirty = CFG, {}, True
+b3.db = sqlite3.connect(":memory:")
+b3.db.executescript(B.SCHEMA)
+b3.wiki = tmpd / "wiki"
+b3.seg = B.Segmenter(CFG, lambda s: None)
+t_now = time.time()
+secret = json.dumps({"AI에게 한 질문": ["비밀질문"], "검색어": ["비밀검색"], "입력한 글": {"예시": ["비밀입력"]}, "사이트/폴더": "kbstar.com"}, ensure_ascii=False)
+b3.db.execute("INSERT INTO episodes(id,start,end,status,app,title,summary,sensitive) VALUES(1,?,?,'closed','Chrome','비밀제목 닫힘',?,1)", (t_now - 600, t_now - 300, secret))
+b3.db.execute("INSERT INTO episodes(id,start,end,status,app,title,summary,sensitive) VALUES(2,?,?,'open','Chrome','비밀제목 열림',?,1)", (t_now - 200, t_now - 1, secret))
+b3.db.execute("INSERT INTO episodes(id,start,end,status,app,title,summary,sensitive) VALUES(3,?,?,'closed','Notes','공개 제목','{}',0)", (t_now - 900, t_now - 700))
+b3.render()
+out = (b3.wiki / "now.md").read_text(encoding="utf-8") + "".join(f.read_text(encoding="utf-8") for f in (b3.wiki / "timeline").glob("*.md"))
+check("민감 구간은 now.md·타임라인에 내용 없음", "비밀" not in out and "kbstar" not in out and "민감한 곳(내용 숨김)" in out and "공개 제목" in out, out)
+
 print("\n모두 통과" if not failed else f"\n실패 {failed}건")
-sys.exit(1 if failed else 0)
+if __name__ == "__main__":
+    sys.exit(1 if failed else 0)
+
+import unittest  # noqa: E402
+
+
+class Checks(unittest.TestCase):
+    """python -m unittest discover -s brain 으로도 돌게: 위 점검이 하나라도 실패하면 실패"""
+
+    def test_checks(self):
+        self.assertEqual(failed, 0, f"실패 {failed}건 (위 FAIL 줄)")

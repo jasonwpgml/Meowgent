@@ -50,7 +50,7 @@ try:
     br.execute("INSERT INTO labels VALUES(1,'project','meowgent',?)", (now,))
     br.commit()
     for d in ("2026-10-08", "2026-11-10"):
-        (wiki / "timeline" / f"{d}.md").write_text(f"# {d}\n")
+        (wiki / "timeline" / f"{d}.md").write_text(f"# {d}\n", encoding="utf-8")
 
     # 설정 해석
     check("보관할 곳: 호스트:경로", A.target({"archiveTo": "samsung:/C:/x/arch/"}) == ("samsung", "/C:/x/arch"))
@@ -112,7 +112,7 @@ try:
     # sftp 배치: 상위 폴더부터 만들고, 올린 걸 다시 받아 맞춰 본다
     calls = []
     def fake_run(cmd, **kw):
-        batch = Path(cmd[cmd.index("-b") + 1]).read_text().splitlines()
+        batch = Path(cmd[cmd.index("-b") + 1]).read_text(encoding="utf-8").splitlines()
         calls.append((cmd, batch))
         put = batch[-2].split('"')
         get = batch[-1].split('"')
@@ -126,7 +126,7 @@ try:
           == ['-mkdir "/C:"', '-mkdir "/C:/Users"', '-mkdir "/C:/Users/me"', '-mkdir "/C:/Users/me/arch"'], batch)
     check("다시 받아 맞으면 sha256", digest == A.sha256(a))
     def bad_run(cmd, **kw):
-        batch = Path(cmd[cmd.index("-b") + 1]).read_text().splitlines()
+        batch = Path(cmd[cmd.index("-b") + 1]).read_text(encoding="utf-8").splitlines()
         Path(batch[-1].split('"')[3]).write_bytes(b"broken")
         class R: returncode = 0; stdout = ""; stderr = ""
         return R
@@ -137,8 +137,52 @@ try:
         check("다시 받은 게 다르면 실패", True)
     check("보낸 뒤 배치·사본 지움", sorted(p.name for p in tmp.iterdir() if p.is_file()) == ["a.gz", "b.gz"],
           [p.name for p in tmp.iterdir()])
+
+    # archive.json 이 이상해도: through 가 숫자가 아니거나 NaN·무한대면 0 으로 보고 지우기를 막는다
+    d2 = tmp / "data2"
+    d2.mkdir()
+    on = {"archiveTo": "samsung:/x"}
+    odd = {}
+    for raw in ('{"through": NaN}', '{"through": Infinity}', '{"through": "1e12"}', '{"through": true}', '[1]', 'null', '{깨짐'):
+        (d2 / A.STATE).write_text(raw, encoding="utf-8")
+        odd[raw] = A.limit(on, d2)
+    check("through 가 NaN·무한대·글자·true 거나 파일이 깨졌으면 상한 0", all(v == 0.0 for v in odd.values()), odd)
+    (d2 / A.STATE).write_bytes(b"\xff\xfe\x00")
+    check("archive.json 이 UTF-8 이 아니어도 상한 0", A.load_state(d2) == {} and A.limit(on, d2) == 0.0)
+    (d2 / A.STATE).write_bytes(b"\xef\xbb\xbf" + b'{"through": 123.0}')
+    check("BOM 붙은 archive.json 도 읽음", A.limit(on, d2) == 123.0)
+    (d2 / A.STATE).write_text('{"through": NaN}', encoding="utf-8")
+    sent.clear()
+    A.run(on, d2, wiki, (30, 180), now=now, log=logs.append, sender=fake)
+    check("through 가 NaN 이면 처음부터 다시 보냄", sent.get("name", "").endswith("-start-20261019.jsonl.gz")
+          and A.load_state(d2)["through"] == end, sent.get("name"))
+    A.save_state(d2, {"to": "집:/보관 ❓"})
+    check("archive.json 은 UTF-8 로 씀", json.loads((d2 / A.STATE).read_bytes().decode("utf-8")) == {"to": "집:/보관 ❓"})
+
+    # 타임라인: 한글은 UTF-8 그대로, UTF-8 이 아닌 글자가 섞여도 보관이 죽지 않는다
+    w2 = tmp / "wiki2"
+    (w2 / "timeline").mkdir(parents=True)
+    (w2 / "timeline" / "2026-10-08.md").write_bytes("# 한글 타임라인 ❓\n".encode("utf-8"))
+    (w2 / "timeline" / "2026-10-09.md").write_bytes(b"\xff\xfe broken \xb0\n")
+    (w2 / "timeline" / "notes.md").write_bytes(b"x")
+    recs = {r["date"]: r["text"] for r in A.records(d2, w2, 0, end)}
+    check("타임라인은 UTF-8 로 읽음", recs.get("2026-10-08") == "# 한글 타임라인 ❓\n", recs)
+    check("깨진 글자가 있어도 보관함, 날짜 이름이 아닌 파일은 뺌", "broken" in recs.get("2026-10-09", "") and set(recs) == {"2026-10-08", "2026-10-09"}, recs)
+    check("빈 데이터 폴더도 meta 한 줄은 나옴", A.export(tmp / "없음", tmp / "없음", 0, end, tmp / "e.gz", now) == 0
+          and json.loads(gzip.decompress((tmp / "e.gz").read_bytes()).decode("utf-8"))["kind"] == "meta")
+    (tmp / "e.gz").unlink()
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
 
 print("\n모두 통과" if not failed else f"\n실패 {failed}건")
-sys.exit(1 if failed else 0)
+if __name__ == "__main__":
+    sys.exit(1 if failed else 0)
+
+import unittest  # noqa: E402
+
+
+class Checks(unittest.TestCase):
+    """python -m unittest discover -s brain 으로도 돌게: 위 점검이 하나라도 실패하면 실패"""
+
+    def test_checks(self):
+        self.assertEqual(failed, 0, f"실패 {failed}건 (위 FAIL 줄)")
